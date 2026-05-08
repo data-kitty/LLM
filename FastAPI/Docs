@@ -1,0 +1,440 @@
+# FastAPI-SQLAlchemy
+
+### 一、通过类生成表
+
+**Step1：在base.py中定义Base基类**
+
+```
+from sqlalchemy.ext.declarative import declarative_base
+
+# 生成基类，所有模型需继承该类
+Base = declarative_base()
+```
+
+**Step2：在models.py中定义ORM模型类（映射MySQL表）**
+
+```
+# 模型类在定义的时候需要继承Base基类。
+# 模型类对应MySQL中的表，类属性对应表字段，通过 Column 定义字段类型和约束。
+from sqlalchemy import Column, Integer, String, ForeignKey, Date
+from sqlalchemy.orm import relationship
+from base import Base
+
+class Department(Base):
+    """部门模型（一对多：一个部门包含多个员工）"""
+    __tablename__ = "departments"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(50), nullable=False, unique=True)  # 部门名称
+    location = Column(String(100))  # 部门位置（如"北京总部"）
+
+    # 一对多关联员工：返回员工列表，显式指定外键（可选，但更清晰）
+    employees = relationship(
+        "Employee",
+        back_populates="department",
+        # 可选：级联删除（删除部门时自动删除下属员工，根据业务选择）
+        # cascade="all, delete-orphan",
+        # 可选：懒加载策略，优化查询性能
+        lazy="selectin"
+    )
+
+class Employee(Base):
+    """员工模型（多对一：多个员工属于一个部门）"""
+    __tablename__ = "employees"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(50), nullable=False)  # 姓名
+    age = Column(Integer)  # 年龄
+    hire_date = Column(Date)  # 入职日期
+
+    # 添加外键约束，绑定到departments.id
+    department_id = Column(
+        Integer,
+        ForeignKey("departments.id", ondelete="RESTRICT"),  # 禁止删除有员工的部门
+        nullable=False  # 员工必须归属一个部门（根据业务可改为True，允许无部门）
+    )
+
+    # 核心修正：多对一关联，指定uselist=False（返回单个部门对象）
+    department = relationship(
+        "Department",
+        back_populates="employees",
+        lazy="joined"  # 可选：立即加载部门数据，减少查询次数
+    )
+```
+
+**Step3：在database.py创建引擎以及会话**
+
+```
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+# MySQL 连接格式：mysql+pymysql://用户名:密码@主机地址:端口/数据库名
+DATABASE_URL = "mysql+pymysql://root:Aa666666@localhost:3306/test_sql"
+
+# 创建引擎（echo=True 会打印执行的 SQL，方便调试）
+engine = create_engine(
+    DATABASE_URL,
+    echo=True,  # 是否启用日志输出 开发环境启用，生产环境关闭
+    pool_pre_ping=True  # 连接前检查有效性，避免连接失效
+)
+
+# 创建会话工厂（绑定引擎）
+SessionLocal = sessionmaker(
+    autocommit=False,  # 关闭自动提交，需手动 commit()
+    bind=engine
+)
+```
+
+**Step4：在main.py中提供建表方法**
+
+```
+from base import Base
+from database import engine
+from insert import insert_data
+from delete import delete_data
+from update import update_data
+from models import Employee , Department
+
+# 创建表
+def create_table():
+    # Base.metadata：是 Base 类自带的一个 MetaData 对象，它是 SQLAlchemy 的 “注册表”，
+    # 所有继承自 Base 的模型类，都会自动把自己对应的表结构注册到这个 metadata 里。
+    print("注册的表名:", Base.metadata.tables.keys())
+
+    # 创建所有模型对应的表
+    # create_all() 会遍历 metadata.tables 里的所有表对象，检查数据库中是否存在这些表；
+    # 如果表不存在，就用 engine 这个数据库连接，在数据库里创建对应的表结构；
+    # 如果表已经存在，它不会做任何修改（不会覆盖或删除表，所以重复调用是安全的）。
+    Base.metadata.create_all(bind=engine)
+    print("表创建成功")
+
+
+if __name__ == '__main__':
+    create_table()
+    insert_data()
+    delete_data()
+    update_data()
+    pass
+```
+
+**其他：新增、修改、删除、查询数据**
+
+```
+# 新增
+from datetime import date
+from database import SessionLocal
+from models import Department, Employee
+
+def insert_data():
+    # 获取数据库会话
+    db = SessionLocal()
+    try:
+        # =========== 第一步：新增部门 =============
+        new_dept = Department(
+            name="运行部",  # 部门名称（唯一）
+            location="北京总部"  # 部门位置
+        )
+        db.add(new_dept)  # 将部门对象加入会话
+        db.commit()  # 提交到数据库（执行 INSERT 语句）
+        db.refresh(new_dept)  # 刷新对象，获取自增的 id 等字段
+
+        # =========== 第二步：新增关联的员工 ===========
+        # 员工1：关联上面创建的研发部
+        emp1 = Employee(
+            name="张三",
+            age=30,
+            hire_date=date(2023, 1, 1),  # 入职日期（datetime.date 类型）
+            department_id=new_dept.id  # 关联部门 ID（外键）
+        )
+        # 员工2：同部门的另一个员工
+        emp2 = Employee(
+            name="李四",
+            age=28,
+            hire_date=date(2023, 3, 15),
+            department_id=new_dept.id
+        )
+
+        # 批量添加员工（也可逐个 add）
+        db.add_all([emp1, emp2])
+        db.commit()  # 提交员工数据
+        # 刷新员工对象，获取自增 ID
+        db.refresh(emp1)
+        db.refresh(emp2)
+
+        # ===================== 输出结果 =====================
+        print(f"新增部门：ID={new_dept.id}，名称={new_dept.name}，位置={new_dept.location}")
+        print(f"新增员工1：ID={emp1.id}，姓名={emp1.name}，所属部门={new_dept.name}")
+        print(f"新增员工2：ID={emp2.id}，姓名={emp2.name}，所属部门={new_dept.name}")
+
+        # 验证关联关系（通过 ORM 关联查询）
+        print("\n【验证关联关系】")
+        # 从员工查部门
+        print(f"员工{emp1.name}的部门名称：{emp1.department.name}")
+        # 从部门查员工
+        dept_employees = new_dept.employees
+        print(f"部门{new_dept.name}的员工列表：{[emp.name for emp in dept_employees]}")
+
+    except Exception as e:
+        db.rollback()  # 出错时回滚
+        print(f"新增失败：{e}")
+    finally:
+        db.close()  # 关闭会话
+```
+
+```
+# 修改
+from database import SessionLocal
+from models import Employee
+
+def update_data():
+    # 获取会话
+    session = SessionLocal()
+    try:
+        # 修改员工年龄
+        emp = session.query(Employee).filter(Employee.name == "张三").first()
+        if emp:
+            emp.age = 31  # 直接修改属性
+            session.commit()  # 提交更新
+            print(f"修改后 {emp.name} 的年龄：{emp.age}")
+
+    except Exception as e:
+        session.rollback()  # 出错时回滚
+        print(f"修改失败：{e}")
+    finally:
+        session.close()  # 关闭会话
+```
+
+```
+# 删除
+from database import SessionLocal
+from models import Employee
+
+def delete_data():
+    # 获取会话
+    session = SessionLocal()
+
+    try:
+        # 删除单个员工
+        emp = session.query(Employee).filter(Employee.name == "李四").first()
+        if emp:
+            session.delete(emp)
+            session.commit()
+            print(f"已删除员工：{emp.name}")
+
+    except Exception as e:
+        session.rollback()  # 出错时回滚
+        print(f"刪除失败：{e}")
+    finally:
+        session.close()  # 关闭会话
+```
+
+### 二、通过表生成类
+
+**自动生成models.py模型类并进行测试**
+
+```
+import subprocess
+import sys
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, Session
+
+# 创建数据库引擎
+db_host = "localhost"
+db_port = 3306
+db_name = "test_sql"
+db_user_name = "root"
+db_password = "Aa666666"
+url = f"mysql+pymysql://{db_user_name}:{db_password}@{db_host}:{db_port}/{db_name}?charset=utf8mb4"
+engine = create_engine(url, echo=True)
+
+# 配置会话工厂
+engine = create_engine(url)
+SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+
+# 生成模型类
+def table_2_model(run=False):
+    """将数据库表映射为Python类"""
+    if not run:
+        return
+    output_path = "models.py"
+
+    venv_python = sys.executable  # 若PyCharm使用虚拟环境，这里会返回.venv下的python.exe
+    print("当前使用的Python路径：", venv_python)  # 确认输出是.venv/Scripts/python.exe
+
+    cmd = [venv_python, "-m", "sqlacodegen", url]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+
+    # 打印执行结果（定位问题核心）
+    print("=== 命令执行结果 ===")
+    print(f"返回码（0=成功，非0=失败）：{result.returncode}")
+    print(f"标准输出：\n{result.stdout}")
+    print(f"错误输出：\n{result.stderr}")  # 重点看这里，会显示失败原因
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(result.stdout)
+
+
+# 向员工和部门表中插入数据
+def insert_dept_emp():
+    # 1. 创建员工对象（用关键字参数，日期转换为date类型）
+    emp = Employees(
+        id=100,  # 显式指定参数名
+        name='zs',
+        age=20,
+        # hire_date=date(2025, 10, 10)  # 字符串转date对象
+        hire_date='2025-10-10'  # 字符串转date对象
+    )
+
+    # 2. 创建部门对象（关键字参数，日期转换为datetime类型）
+    dept = Departments(
+        id=10,
+        name='研发部',
+        location='北京',
+        # created_at='2025-10-10',  # 字符串转datetime对象
+        employees=[emp]  # 关联员工
+    )
+
+    # 3. 插入数据库
+    with Session(engine) as session:
+        session.add(dept)
+        try:
+            session.commit()
+            print(f"插入成功！部门ID：{dept.id}，员工ID：{emp.id}")
+        except Exception as e:
+            session.rollback()
+            print(f"插入失败：{e}")
+
+
+if __name__ == "__main__":
+    table_2_model(True)
+    # insert_dept_emp()
+```
+
+### 三、前后端结合
+
+**Step1：在base.py中定义Base基类**
+
+```
+from sqlalchemy.ext.declarative import declarative_base
+
+# 生成基类，所有模型需继承该类
+Base = declarative_base()
+```
+
+**Step2：复用models.py**
+
+```
+from typing import Optional
+import datetime
+
+from sqlalchemy import Date, ForeignKeyConstraint, Index, Integer, String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Departments(Base):
+    __tablename__ = 'departments'
+    __table_args__ = (
+        Index('name', 'name', unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(50, 'utf8mb4_general_ci'), nullable=False)
+    location: Mapped[Optional[str]] = mapped_column(String(100, 'utf8mb4_general_ci'))
+
+    employees: Mapped[list['Employees']] = relationship('Employees', back_populates='department')
+
+
+class Employees(Base):
+    __tablename__ = 'employees'
+    __table_args__ = (
+        ForeignKeyConstraint(['department_id'], ['departments.id'], ondelete='RESTRICT', name='employees_ibfk_1'),
+        Index('department_id', 'department_id')
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(50, 'utf8mb4_general_ci'), nullable=False)
+    department_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    age: Mapped[Optional[int]] = mapped_column(Integer)
+    hire_date: Mapped[Optional[datetime.date]] = mapped_column(Date)
+
+    department: Mapped['Departments'] = relationship('Departments', back_populates='employees')
+```
+
+**Step3：在database.py创建引擎以及会话**
+
+```
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+# MySQL 连接格式：mysql+pymysql://用户名:密码@主机地址:端口/数据库名
+DATABASE_URL = "mysql+pymysql://root:Aa666666@localhost:3306/test_sql"
+
+# 创建引擎（echo=True 会打印执行的 SQL，方便调试）
+engine = create_engine(
+    DATABASE_URL,
+    echo=True,  # 是否启用日志输出 开发环境启用，生产环境关闭
+    pool_pre_ping=True  # 连接前检查有效性，避免连接失效
+)
+
+# 创建会话工厂（绑定引擎）
+SessionLocal = sessionmaker(
+    autocommit=False,  # 关闭自动提交，需手动 commit()
+    bind=engine
+)
+```
+
+**Step4：创建fastapi_sqlalchemy测试**
+
+```
+# fastapi_sqlalchemy.py
+import uvicorn
+from fastapi import FastAPI, Depends, HTTPException
+from sqlalchemy.orm import Session
+from datetime import date
+
+from models import Departments, Employees
+from database import SessionLocal, engine
+
+app = FastAPI()
+
+# 依赖项：获取数据库会话
+def get_db():
+  db = SessionLocal()
+  try:
+    yield db
+  finally:
+    db.close()
+
+# 部门相关接口
+@app.post("/departments/")
+def create_department(name: str, location: str, db: Session = Depends(get_db)):
+  db_department = Departments(name=name, location=location)
+  db.add(db_department)
+  db.commit()
+  db.refresh(db_department)
+  return db_department
+
+@app.get("/departments/")
+def read_departments(db: Session = Depends(get_db)):
+  return db.query(Departments).all()
+
+@app.get("/departments/{department_id}")
+def read_department(department_id: int, db: Session = Depends(get_db)):
+  department = db.query(Departments).filter(Departments.id == department_id).first()
+  if not department:
+    raise HTTPException(status_code=404, detail="Department not found")
+  return department
+
+if __name__ == "__main__":
+  # 直接在代码中启动uvicorn服务器
+  uvicorn.run(
+    app="fastapi_sqlalchemy:app",    # 指定要运行的FastAPI应用实例
+    host="0.0.0.0", # 允许外部访问（本地可通过127.0.0.1或localhost访问）
+    port=8000,   # 端口号
+    reload=True  # 开发模式：代码修改后自动重启（生产环境需去掉）
+)
+```
